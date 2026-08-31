@@ -1,0 +1,416 @@
+\documentclass{llncs}
+
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+
+\begin{document}
+
+\title{A Beam-Conditioned 3D U-Net for Photon Dose Prediction on CT}
+
+\author{Jyothi Sree Masina\thanks{Corresponding author. Email: \texttt{jyothisreedurgamasina@gmail.com}}}
+\institute{Independent submission, DoseRAD2026 Grand Challenge}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Monte Carlo dose calculation remains the accuracy benchmark in
+radiotherapy planning, but its runtime rules out interactive use, which
+is what motivated this work: a learned surrogate that predicts photon
+dose distributions directly from CT imaging and beam geometry. The
+model is a 3D U-Net (5-level encoder/decoder, channel widths
+16--32--64--128--256, two residual units per block, 4.8M parameters)
+conditioned on a ray-traced beam-path mask that is concatenated onto
+the CT volume as a second input channel before the first convolution.
+Volumes are resampled to an isotropic 2\,mm grid at $256^3$ voxels.
+Training combines a masked high-dose MAE term aligned with the
+challenge's own scoring metric with two auxiliary full-field
+regularizers, optimized with AdamW and a cosine learning-rate
+schedule under mixed precision. The most interesting part of this
+project turned out not to be the architecture but a debugging episode:
+the first full training run looked fine on Masked MAE ($9.5\%$) yet
+scored badly on two of the other metrics -- IDD curve distance sat at
+$126.5$ against an expected range of roughly $10^{-2}$ to $10^0$, and
+the Gamma pass rate was only $1.3\%$. Chasing that down turned up a
+loss function that never penalized dose predicted outside the
+patient's body, so the network had no incentive to keep that region
+clean. Adding a third loss term for exactly that region dropped IDD
+curve distance to $0.56$ -- more than two hundred times smaller -- and
+lifted Gamma pass rate to $3.3\%$, while Masked MAE stayed essentially
+unchanged, which is what you'd expect from a fix that targets a
+blind spot in the original metric rather than the metric itself. The
+resulting model runs at roughly 0.16 seconds per control point on an
+A100, about six times inside the challenge's one-second-per-beam
+budget, and is packaged as a Docker container implementing the
+platform's inference API.
+\end{abstract}
+
+\begin{center}
+\textbf{Keywords:} dose prediction, deep learning, radiotherapy, 3D
+U-Net, Monte Carlo surrogate, photon therapy
+\end{center}
+
+% =====================================================================
+\section{Introduction}
+
+Computing the 3D radiation dose a patient will absorb from a given
+beam arrangement is central to radiotherapy planning, and Monte Carlo
+simulation -- tracking individual particle histories through the
+patient's CT-derived geometry -- is still the accuracy benchmark for
+that computation. It's also slow: a single plan can take minutes to
+hours to converge to low statistical noise, which in practice limits
+how many plan variants a clinician can afford to evaluate before
+committing to one. That cost is the whole reason learned surrogate
+models are interesting here -- if a network can approximate Monte
+Carlo output at a fraction of the runtime, dose feedback stops being
+a batch process and starts being something closer to real time.
+
+This work targets the CT variant of that problem for photon external
+beam therapy: given a patient CT volume and one control point's beam
+geometry (gantry angle, isocenter, multi-leaf collimator aperture),
+predict the 3D dose a Geant4 Monte Carlo simulation would produce.
+Submissions are scored across five metrics -- Masked MAE in the
+high-dose region, IDD curve shape fidelity, a stratified full-plan
+MAE, a 3D Gamma Index, and a DVH-based clinical score -- and have to
+run within a strict per-beam time budget on the reference hardware.
+
+What follows describes the architecture and training setup, and then
+spends some time on a specific debugging episode that ended up being
+the most useful part of the project: a model that looked healthy on
+its primary training metric but was quietly leaking dose outside the
+patient, invisible to that metric and damaging to two others.
+
+% =====================================================================
+\section{Methods}
+
+\subsection{Data}
+
+Each patient in the training set has a planning CT volume, a set of
+photon beams from an Elekta Versa HD linac with a 160-leaf Agility
+MLC, and per beam a sequence of control points describing the beam's
+geometry at that delivery instant. Ground-truth dose is provided per
+control point, on the same grid as the source imaging, from
+Geant4~\cite{geant4} simulation. Every (patient, beam, control point) triple is treated as
+an independent example -- 77 patients, 3 beams each, 180 control
+points per beam.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, minimum height=0.9cm, minimum width=2.1cm, align=center, font=\small},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[box] (raw) {Raw CT\\volume};
+\node[box, right=0.5cm of raw] (resample) {Resample to\\2mm isotropic};
+\node[box, right=0.5cm of resample] (crop) {Center crop\\/ pad to $256^3$};
+\node[box, right=0.5cm of crop] (norm) {Clip HU\\$[-1000,3000]$\\scale to $[0,1]$};
+\node[box, below=0.7cm of norm] (mask) {Body mask\\(HU $>-500$)};
+\node[box, below=0.7cm of crop] (aug) {+Gaussian noise\\$\sigma=0.02$, $p=0.5$\\(train only)};
+\draw[arr] (raw) -- (resample);
+\draw[arr] (resample) -- (crop);
+\draw[arr] (crop) -- (norm);
+\draw[arr] (norm) -- (mask);
+\draw[arr] (crop.south) -- (aug.north);
+\end{tikzpicture}
+\caption{CT preprocessing pipeline. The body mask feeds the loss
+function (Section~2.3), not the network input directly.}
+\end{figure}
+
+Volumes are resampled to an isotropic $2\times2\times2$\,mm grid and
+center cropped or padded to a fixed $256^3$ shape so every example
+shares a common tensor size for batching -- the crop/pad step also
+updates the tracked image origin, which matters because the beam
+encoder's ray tracing works in physical coordinates and would
+otherwise drift out of alignment. CT intensities are clipped to
+$[-1000, 3000]$ HU and scaled to $[0,1]$. A body mask, thresholded at
+$-500$\,HU, is used as an auxiliary training signal rather than as a
+network input. Ground-truth dose values are scaled by a fixed
+constant (10{,}000), chosen after measuring typical per-control-point
+dose maxima across 120 real dose files (roughly
+$5\times10^{-5}$--$1.3\times10^{-4}$\,Gy) so the regression target
+sits near $O(1)$.
+
+At training time only, we apply one intensity-only augmentation --
+additive Gaussian noise, $\sigma=0.02$, applied with probability
+$0.5$. We left out geometric augmentation deliberately: beam
+parameters live in physical coordinates, and flipping or rotating the
+image without also transforming those parameters would just introduce
+a subtle inconsistency that seemed not worth the added bookkeeping to
+avoid. The train/validation split is defined at the patient level
+(90/10, 8 of 77 patients held out), not per control point, so
+validation actually measures generalization to unseen anatomy. The
+same 8-patient split served both model selection and final reporting;
+no data outside the challenge's official release was used.
+
+\subsection{Model}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, minimum height=1cm, minimum width=2.3cm, align=center, font=\small},
+  enc/.style={draw, rounded corners, minimum height=1cm, minimum width=2.6cm, align=center, font=\small, fill=gray!10},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[box] (ct) {Normalized\\CT volume};
+\node[enc, below=1.1cm of ct] (beam) {Photon beam encoder\\(ray-traced aperture\\from gantry angle,\\isocenter, MLC leaves)};
+\node[box, right=1.6cm of ct, minimum height=2.6cm, yshift=-0.65cm] (concat) {Channel\\concat\\(2$\times256^3$)};
+\node[box, right=1.6cm of concat, minimum width=2.4cm] (unet) {3D U-Net\\16-32-64-128-256\\2 res.\ units/block};
+\node[box, right=1.5cm of unet] (dose) {Predicted\\dose volume};
+\draw[arr] (ct) -- (concat);
+\draw[arr] (beam) -- (concat);
+\draw[arr] (concat) -- (unet);
+\draw[arr] (unet) -- (dose);
+\end{tikzpicture}
+\caption{Model architecture. The beam mask is fused early, as a second
+input channel, so the earliest convolutional features already have
+access to beam geometry.}
+\end{figure}
+
+The network is a 3D U-Net~\cite{unet3d} -- five encoder/decoder levels, channel
+widths 16 through 256, stride-2 downsampling, two residual units per
+block, instance normalization -- built on MONAI's~\cite{monai} \texttt{UNet}. It
+takes a two-channel input (normalized CT, beam-path mask) and outputs
+a single-channel dose volume of the same spatial size. Conditioning
+on the beam is early: the beam mask is concatenated as a second input
+channel before the first convolution rather than injected somewhere
+deeper in the network. The model has $4{,}806{,}398$ trainable
+parameters, initialized with the framework's default convolutional
+initialization -- nothing pretrained, trained from scratch.
+
+The beam encoder itself converts a control point's gantry angle,
+isocenter, and MLC leaf positions into a dense 3D feature map by ray
+tracing: for each voxel, it checks whether that voxel falls inside
+the beam's rectangular field as delimited by the current leaf
+positions, projected along the central axis at the given gantry
+angle, producing a soft-edged mask of the beam path. The coordinate
+grid this ray tracing runs on only depends on volume shape and voxel
+spacing, both fixed after preprocessing, so it's built once and reused
+across patients, with each patient's isocenter applied as a cheap
+offset rather than rebuilding the grid from scratch every time.
+Running that on the GPU rather than the CPU gave roughly a
+78$\times$ speedup, which turned out to matter for both training
+throughput and staying inside the per-beam inference budget.
+
+\subsection{Training}
+
+We train with AdamW (learning rate $2\times10^{-4}$, weight decay
+$1\times10^{-5}$) and cosine annealing, using mixed precision and
+gradient-norm clipping (max norm 1.0). Batch size is fixed at 1 --
+each example needs its own beam-encoder call regardless of batching,
+since the encoder isn't vectorized across samples with different
+origins. A finite-value check ahead of both the backward pass and the
+optimizer step skips any step that would otherwise apply a non-finite
+loss or gradient; an earlier, unguarded run had silently collapsed to
+a constant NaN output partway through its first epoch and nobody
+noticed until the run finished days later, which is the kind of
+mistake you only make once.
+
+\paragraph{Loss.} The loss centers on the challenge's own primary
+per-beam metric, Masked MAE -- mean absolute error inside the
+high-dose region (dose at or above 10\% of that beam's maximum),
+normalized by that maximum. We train a directly differentiable version
+of exactly that quantity, rather than a loose stand-in, so the
+training objective and the scored metric stay as close as possible.
+On its own, though, that term gives the network no gradient signal
+outside the high-dose region, so we add a full-field L1 term
+restricted to the body mask, and -- after the episode below -- a
+third term restricted to everything outside it:
+\begin{equation}
+    \mathcal{L} = w_m \, \mathcal{L}_{\text{masked}}
+                + w_b \, \mathcal{L}_{\text{body}}
+                + w_o \, \mathcal{L}_{\text{outside}},
+\end{equation}
+with $w_m=1.0$ and $w_b=w_o=0.2$.
+
+\paragraph{Finding the Leak.} After the first full 10-epoch run
+(trained with just $\mathcal{L}_{\text{masked}}$ and
+$\mathcal{L}_{\text{body}}$), Masked MAE looked reasonable at
+$9.5\%$. But IDD curve distance and Gamma pass rate were both
+badly off (Table~1, ``before''), in a way that didn't look like
+ordinary undertraining. The obvious suspect was the loss itself:
+neither term it used ever looks at voxels outside the body mask, so
+the network had no reason to keep that region clean -- it simply
+never showed up in the gradient. Before touching any code, we checked
+what ground-truth dose outside the body actually looks like in the
+real validation data: about $1\times10^{-8}$ on average, five or six
+orders of magnitude below typical in-body dose maxima
+($\sim10^{-4}$). That confirmed the leakage theory rather than some
+other, less tractable explanation -- dose outside the body is
+supposed to be essentially zero, so anything the model was putting
+there was purely a training artifact. We added
+$\mathcal{L}_{\text{outside}}$ and fine-tuned from the pre-fix run's
+best checkpoint for five more epochs under the same optimizer
+settings.
+
+\subsection{Evaluation}
+
+We evaluate against four of the challenge's five metrics on the same
+8 held-out patients (540 control points each): Masked MAE, IDD curve
+distance (RMS deviation between predicted and ground-truth depth-dose
+profiles along the beam axis, normalized by peak ground-truth IDD),
+Stratified Plan MAE (full-plan L1 error split by dose band), and 3D
+local Gamma Index at $1\%/1$\,mm, using each plan's own maximum dose
+as a stand-in for a real prescription dose, since RTSTRUCT data isn't
+available locally. The fifth metric, a DVH-based clinical score,
+needs structure/contour data we don't have, so we report it as
+unavailable rather than approximate it. We measured inference latency
+directly against the packaged container, decomposed per control
+point rather than as one aggregate timing. Given the small held-out
+set (8 patients), we're reporting point estimates rather than
+confidence intervals -- the pre/post-fix comparison in Table~1 is
+large enough (a $225\times$ change in one metric) that it doesn't
+really need a formal significance test to interpret. We didn't run
+any post-hoc explainability method on the trained network; the
+debugging process above localized the defect through metric
+decomposition and ground-truth inspection instead.
+
+% =====================================================================
+\section{Results}
+
+\begin{table}[t]
+\centering
+\caption{Validation metrics before and after the out-of-body fix
+(8 held-out patients, 540 control points each).}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Metric & Before & After \\
+\midrule
+Masked MAE                  & 0.0953 (9.5\%) & 0.0949 (9.5\%) \\
+IDD curve distance          & 126.5          & \textbf{0.56} \\
+Stratified Plan MAE         & 0.0716 (7.2\%) & 0.0509 (5.1\%) \\
+Gamma pass rate (1\%/1\,mm) & 0.0135 (1.3\%) & 0.0328 (3.3\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+IDD curve distance dropped about $225\times$ and landed squarely in
+the range you'd expect for a working model; Stratified Plan MAE and
+Gamma pass rate both improved substantially too, while Masked MAE
+barely moved -- which is exactly what should happen when the fix
+targets a blind spot in the region that metric never looks at in the
+first place. Gamma pass rate is still low in absolute terms, and we
+suspect at least part of that is our local prescription-dose stand-in
+rather than a pure accuracy problem, though we haven't been able to
+check that against real prescription data. The full fine-tune ran to
+completion without further crashes; validation loss was actually
+lowest right after the first post-fix epoch and crept back up a bit
+in later epochs, so the checkpoint we're reporting -- and the one
+that's packaged for submission -- is that first post-fix epoch, not
+the last one.
+
+Measured inference latency inside the container, after clearing out a
+few avoidable costs (a redundant CPU copy, a duplicate SimpleITK
+round-trip for cutoff thresholding, and unwarmed CUDA kernel
+selection on the very first call), comes out to about
+$0.16$\,s/control point on an A100 -- roughly $6\times$ under the
+one-second-per-beam limit. We haven't independently confirmed timing
+on the challenge's actual reference hardware (an AWS g5 instance). We
+didn't find any specific patient or beam geometry that performed
+noticeably worse than the rest of the held-out set once the fix was
+in.
+
+The model is packaged behind the platform's required
+\texttt{invoke} HTTP API -- a \texttt{/health} endpoint the platform
+polls until the model has loaded and warmed, and a \texttt{/invoke}
+endpoint that runs one prediction -- following the documented
+input/output contract: imaging and beam metadata arrive in fixed,
+always-populated 10-slot batches (unused slots hold
+$1\times1\times1$ placeholder volumes), and predicted dose goes back
+in the same structure, stacked into a genuine 4D volume via
+SimpleITK's \texttt{JoinSeries} rather than a raw array stack, which
+can silently corrupt multi-beam output. The output grid matches each
+input volume's size, spacing, origin, and direction exactly. We
+tested the container end-to-end against real patient input before
+submitting it.
+
+% =====================================================================
+\section{Discussion}
+
+The real takeaway here isn't a specific number, it's a pattern worth
+watching for in general: a model can look fine on the metric it's
+directly trained against while quietly failing on anything that
+metric doesn't examine. Masked MAE gave zero signal about the
+out-of-body leak; it only became visible by running the full metric
+suite and treating a metric that looks at a region the loss ignores
+as telling you something genuinely new, rather than assuming it's
+redundant with the training loss. That seems like a reasonable
+default for any dose-prediction system trained against a
+partial-field objective -- keep at least one evaluation metric that
+looks somewhere the loss doesn't.
+
+Personally, the part of this project I would point to as the most
+useful is how uneventful it feels in hindsight. The out-of-body leak
+was a genuinely dumb bug -- obvious in retrospect, invisible during
+training -- and finding it was not clever, it was just refusing to
+trust one good number without checking the ones next to it. If I had
+to give one piece of advice to someone starting a similar project, it
+would be exactly that: build the full metric suite before trusting the
+first checkpoint, not after.
+
+\paragraph{Limitations.} Gamma pass rate, before and after the fix,
+is computed against a locally approximated prescription dose rather
+than real RTSTRUCT data, which isn't in the local training release;
+that could be understating true Gamma performance on the actual test
+set in a way we can't currently separate from a genuine accuracy gap.
+The DVH-based clinical score couldn't be computed locally at all for
+the same reason, so how this submission does on that fifth metric is
+unknown until the platform scores it. Validation rests on 8 held-out
+patients, without confidence intervals -- a bigger held-out set would
+give a tighter bound on the numbers in Table~1. Inference timing is
+confirmed on our own A100 but not on the challenge's actual reference
+hardware, so the $6\times$ margin, while comfortable, hasn't been
+independently reproduced on the scoring platform. And we validated
+the loss fix by its effect on aggregate held-out metrics, not by an
+ablation isolating how much of the improvement comes from the new
+loss term specifically versus the extra five epochs of fine-tuning it
+was trained alongside.
+
+% =====================================================================
+\section{Author Contributions}
+
+Jyothi Sree Masina: Conceptualization, Methodology, Software,
+Validation, Formal analysis, Investigation, Data curation,
+Writing -- original draft, Writing -- review \& editing,
+Visualization, Supervision, Project administration.
+
+% =====================================================================
+\section{Other Information}
+
+\paragraph{Funding.} This work received no external funding.
+
+\paragraph{Availability.} Source code (training pipeline, beam
+encoder, loss functions, evaluation harness, and Docker packaging
+scripts) is being made available in a dedicated public repository for
+this submission, consistent with the challenge's open-source
+requirement for winning teams.
+
+\paragraph{Disclosure of Interests.} The author has no competing
+interests to declare that are relevant to the content of this
+article.
+
+% =====================================================================
+\begin{thebibliography}{9}
+
+\bibitem{geant4}
+S. Agostinelli \emph{et al.}, ``Geant4 -- a simulation toolkit,''
+\emph{Nucl. Instrum. Methods Phys. Res. A}, vol. 506, no. 3,
+pp. 250--303, 2003, doi: 10.1016/S0168-9002(03)01368-8.
+
+\bibitem{unet3d}
+{\"O}. {\c C}i{\c c}ek, A. Abdulkadir, S. S. Lienkamp, T. Brox, and
+O. Ronneberger, ``3D U-Net: learning dense volumetric segmentation
+from sparse annotation,'' in \emph{Proc. MICCAI}, 2016, pp. 424--432,
+doi: 10.1007/978-3-319-46723-8\_49.
+
+\bibitem{monai}
+M. J. Cardoso \emph{et al.}, ``MONAI: An open-source framework for
+deep learning in healthcare,'' \emph{arXiv:2211.02701}, 2022,
+doi: 10.48550/arXiv.2211.02701.
+
+\end{thebibliography}
+
+\end{document}
