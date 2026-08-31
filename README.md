@@ -8,11 +8,9 @@ geometry, in place of running a full Monte Carlo simulation.
 
 The full write-up — architecture, training, and a debugging episode where a
 model that looked healthy on its training metric was quietly leaking dose
-outside the patient's body — is the companion LNCS report, [*A
-Beam-Conditioned 3D U-Net for Photon Dose Prediction on
-CT*](https://github.com/JyothiSreeMasina/Doserad2026/blob/main/paper/photon_dose_ct_lncs.pdf),
-in the [main project repository](https://github.com/JyothiSreeMasina/Doserad2026),
-which also holds this team's other three DoseRAD2026 reports.
+outside the patient's body — is the companion LNCS report,
+[*A Beam-Conditioned 3D U-Net for Photon Dose Prediction on
+CT*](paper/photon_dose_ct_lncs.pdf), included in this repository.
 
 ## Approach
 
@@ -40,9 +38,11 @@ precision (`src/training/trainer.py`).
 
 ```
 src/                Data pipeline, beam encoder, model, losses, training loop, evaluation metrics
+scripts/             train.py, evaluate_cloud.py — training and evaluation entry points
 configs/             Training config (+ fine-tune variants) — beam type, modality, hyperparameters
 docker/              Grand Challenge /health + /invoke submission server (app.py, process.py)
 Dockerfile           Container build (root-level, for Grand Challenge's repo-linked build)
+paper/               LNCS algorithm-description report for this task
 ```
 
 ## Reproducing
@@ -51,11 +51,15 @@ Dockerfile           Container build (root-level, for Grand Challenge's repo-lin
 pip install -r requirements.txt
 ```
 
-The `src/` package here is the same training/evaluation library used across
-this team's four DoseRAD2026 submissions; the training entry point
-(`scripts/train.py`) and evaluation harness (`scripts/evaluate_cloud.py`)
-live in the [main project repository](https://github.com/JyothiSreeMasina/Doserad2026),
-run against `configs/task1_photon_ct.yaml` from this repo.
+**Train:**
+```bash
+python scripts/train.py --config configs/task1_photon_ct.yaml
+```
+
+**Evaluate against local held-out patients:**
+```bash
+python scripts/evaluate_cloud.py --config configs/task1_photon_ct.yaml --checkpoint checkpoints/task1_photon_ct/best.pt
+```
 
 Training data (75 patients, CT + beam JSON + Geant4 control-point-level
 dose) is released by the challenge organizers on
