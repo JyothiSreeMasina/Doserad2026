@@ -1,4 +1,4 @@
-# DoseRAD2026 — Photon Dose Prediction on CT
+# DoseRAD2026: Photon Dose Prediction on CT
 
 Submission code for the photon/CT task of the
 [DoseRAD2026 Grand Challenge](https://doserad2026.grand-challenge.org/):
@@ -6,18 +6,12 @@ predicting a 3D radiation dose distribution (Geant4 Monte Carlo ground
 truth) directly from a patient CT volume and one VMAT control point's beam
 geometry, in place of running a full Monte Carlo simulation.
 
-The full write-up — architecture, training, and a debugging episode where a
-model that looked healthy on its training metric was quietly leaking dose
-outside the patient's body — is the companion LNCS report,
-[*A Beam-Conditioned 3D U-Net for Photon Dose Prediction on
-CT*](paper/photon_dose_ct_lncs.pdf), included in this repository.
-
 ## Approach
 
-A 3D U-Net (5-level encoder/decoder, 16–32–64–128–256 channels, two residual
+A 3D U-Net (5-level encoder/decoder, 16-32-64-128-256 channels, two residual
 units per block, ~4.8M parameters, built on [MONAI](https://monai.io/)'s
-`UNet`) takes a two-channel input — a normalized CT volume and a ray-traced
-beam-path mask — and predicts a single-channel dose volume. The beam mask
+`UNet`) takes a two-channel input, a normalized CT volume and a ray-traced
+beam-path mask, and predicts a single-channel dose volume. The beam mask
 comes from GPU ray tracing of the MLC aperture from gantry angle, isocenter,
 and leaf positions (`PhotonBeamEncoder` in `src/data/beam_encoder.py`),
 concatenated onto the CT volume as a second input channel before the first
@@ -27,22 +21,20 @@ differs there.
 
 Training uses a masked high-dose MAE term aligned with the challenge's own
 scoring metric, plus body-masked and outside-body-masked L1 regularizers
-(`src/training/losses.py`) — the latter added after finding that dose
-predicted outside the patient's body was going completely unpenalized by
-the original loss, invisible to Masked MAE but damaging to two of the
-challenge's other metrics (see the paper's Section 3 for the full
-investigation). Optimized with AdamW and cosine annealing under mixed
-precision (`src/training/trainer.py`).
+(`src/training/losses.py`). The outside-body term was added after finding
+that dose predicted outside the patient's body was going completely
+unpenalized by the original loss, invisible to Masked MAE but damaging to
+two of the challenge's other metrics. Optimized with AdamW and cosine
+annealing under mixed precision (`src/training/trainer.py`).
 
 ## Layout
 
 ```
 src/                Data pipeline, beam encoder, model, losses, training loop, evaluation metrics
-scripts/             train.py, evaluate_cloud.py — training and evaluation entry points
-configs/             Training config (+ fine-tune variants) — beam type, modality, hyperparameters
+scripts/             train.py, evaluate_cloud.py: training and evaluation entry points
+configs/             Training config (+ fine-tune variants): beam type, modality, hyperparameters
 docker/              Grand Challenge /health + /invoke submission server (app.py, process.py)
 Dockerfile           Container build (root-level, for Grand Challenge's repo-linked build)
-paper/               LNCS algorithm-description report for this task
 ```
 
 ## Reproducing
